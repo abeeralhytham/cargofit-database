@@ -1,0 +1,741 @@
+"""Load simulated CARGOFIT data into a development Supabase project.
+
+The CSVs in seed/data are simulated (see seed/data/README.md). They do not
+match the tables one-to-one, so this script reshapes them.
+
+Users
+    Profiles reference auth.users. The script creates test users with the
+    Auth Admin API and puts full_name, phone, and role in user_metadata.
+    The handle_new_user trigger inserts the profiles row. This script does
+    not write to profiles or to the auth tables itself.
+
+Carriers (first 30 CSV rows)
+    One vehicle and one active trip per carrier. The plate is TST-0001
+    upward. Cargo length, width, and height are chosen so the box volume
+    equals capacity_volume_m3. max_payload_kg is capacity_weight_kg.
+
+Shipments (first 100 CSV rows)
+    One open shipment_request per row, assigned round-robin to the 20
+    customers. For a shipment of one parcel, one packages row is written.
+    For two or more parcels, two rows are written: the largest parcel
+    itself, then the remaining parcels combined with quantity. Offers are
+    not created, so every request stays open and the team can test the
+    real offer flow. The on_request_created trigger writes the open
+    history row; this script does not insert status_history.
+
+Dates
+    CSV dates are shifted by the same number of days so the earliest one
+    lands on tomorrow. Gaps between departure and arrival, and between
+    pickup dates, stay the same. If those dates are already in the future,
+    they are left where they are.
+
+Safety
+    The script exits unless SEED_TARGET=dev. It uses the service-role key,
+    which bypasses row level security; triggers still run. Without --reset
+    it stops when any @cargofit.test user already exists. With --reset it
+    deletes only those users, after removing their rows in an order the
+    foreign keys allow.
+
+A row that would break a CHECK constraint or a trigger is skipped and
+logged. The run ends with a count of what was inserted and what was skipped.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import os
+import sys
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from supabase import create_client
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT / "seed" / "data"
+
+CUSTOMER_COUNT = 20
+CARRIER_COUNT = 30
+SHIPMENT_COUNT = 100
+SEED_DOMAIN = "@cargofit.test"
+
+# Box in centimetres. The product divided by 1_000_000 is the CSV capacity.
+VEHICLE_CARGO_CM: dict[str, tuple[Decimal, Decimal, Decimal]] = {
+    "small_van": (Decimal("250.0"), Decimal("140.0"), Decimal("100.0")),  # 3.5 m3
+    "light_truck": (Decimal("500.0"), Decimal("200.0"), Decimal("150.0")),  # 15 m3
+    "medium_truck": (Decimal("700.0"), Decimal("250.0"), Decimal("200.0")),  # 35 m3
+    "semi_trailer": (Decimal("1600.0"), Decimal("250.0"), Decimal("200.0")),  # 80 m3
+}
+
+TENTH = Decimal("0.1")
+THOUSANDTH = Decimal("0.001")
+
+
+@dataclass(frozen=True)
+class PackageSpec:
+    """One packages row. quantity identical parcels are stored as one row."""
+
+    description: str
+    length_cm: Decimal
+    width_cm: Decimal
+    height_cm: Decimal
+    weight_kg: Decimal
+    quantity: int
+
+    def volume_m3(self) -> Decimal:
+        cubic_cm = self.length_cm * self.width_cm * self.height_cm * self.quantity
+        return cubic_cm / Decimal(1_000_000)
+
+
+@dataclass
+class Summary:
+    customers: int = 0
+    carriers: int = 0
+    vehicles: int = 0
+    trips: int = 0
+    requests: int = 0
+    packages: int = 0
+    skipped: list[str] = field(default_factory=list)
+    max_volume_deviation: Decimal = Decimal(0)
+    max_weight_deviation: Decimal = Decimal(0)
+    max_volume_rounded_deviation: Decimal = Decimal(0)
+    max_volume_row: str = ""
+    max_weight_row: str = ""
+
+
+def tenth(value: Decimal) -> Decimal:
+    """Round half up to 0.1, which is how numeric(7,1) and numeric(8,1) store values."""
+    return value.quantize(TENTH, rounding=ROUND_HALF_UP)
+
+
+def at_least_tenth(value: Decimal) -> Decimal:
+    """A stored weight is at least 0.1 kg so the weight_kg > 0 check passes."""
+    rounded = tenth(value)
+    if rounded < TENTH:
+        return TENTH
+    return rounded
+
+
+def scale_box(
+    volume_each_m3: Decimal,
+    length: Decimal,
+    width: Decimal,
+    height: Decimal,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Shrink the largest parcel so one copy is about volume_each_m3.
+
+    Each side is scaled by the cube root of (target volume / box volume),
+    then rounded to 0.1 cm. The result stays inside the largest parcel.
+    When the target is at least as big as the box, the box itself is used.
+    """
+    box_cm3 = length * width * height
+    target_cm3 = volume_each_m3 * Decimal(1_000_000)
+    if target_cm3 >= box_cm3:
+        return (tenth(length), tenth(width), tenth(height))
+
+    scale = (float(target_cm3) / float(box_cm3)) ** (1.0 / 3.0)
+    scaled: list[Decimal] = []
+    for side in (length, width, height):
+        raw = tenth(side * Decimal(str(scale)))
+        if raw < TENTH:
+            raw = TENTH
+        if raw > side:
+            raw = tenth(side)
+        scaled.append(raw)
+    return (scaled[0], scaled[1], scaled[2])
+
+
+def _description(fragile: bool, largest: bool) -> str:
+    if largest and fragile:
+        return "Simulated parcel (largest, fragile)"
+    if largest:
+        return "Simulated parcel (largest)"
+    if fragile:
+        return "Simulated parcel (fragile)"
+    return "Simulated parcel"
+
+
+def _single_row(
+    description: str,
+    count: int,
+    total_volume: Decimal,
+    total_weight: Decimal,
+    length: Decimal,
+    width: Decimal,
+    height: Decimal,
+) -> PackageSpec:
+    """Every parcel shares one size. Identical parcels use quantity."""
+    dimensions = scale_box(total_volume / Decimal(count), length, width, height)
+    weight = at_least_tenth(total_weight / Decimal(count))
+    return PackageSpec(description, *dimensions, weight, count)
+
+
+def _two_rows(
+    fragile: bool,
+    count: int,
+    total_volume: Decimal,
+    total_weight: Decimal,
+    length: Decimal,
+    width: Decimal,
+    height: Decimal,
+) -> list[PackageSpec] | None:
+    """Largest parcel as its own row, plus one row for the rest.
+
+    Returns None when the remainder would have no volume or no weight.
+    The caller then uses the single-row method instead.
+    """
+    box_m3 = length * width * height / Decimal(1_000_000)
+    density = total_weight / total_volume
+    largest_weight = at_least_tenth(box_m3 * density)
+    remaining_volume = total_volume - box_m3
+    remaining_weight = total_weight - largest_weight
+    if remaining_volume <= 0 or remaining_weight <= 0:
+        return None
+
+    rest_count = count - 1
+    dimensions = scale_box(remaining_volume / Decimal(rest_count), length, width, height)
+    rest_weight = at_least_tenth(remaining_weight / Decimal(rest_count))
+    largest = PackageSpec(
+        _description(fragile, largest=True),
+        tenth(length),
+        tenth(width),
+        tenth(height),
+        largest_weight,
+        1,
+    )
+    rest = PackageSpec(_description(fragile, largest=False), *dimensions, rest_weight, rest_count)
+    return [largest, rest]
+
+
+def build_packages(row: dict[str, str]) -> list[PackageSpec]:
+    """Turn one shipments CSV row into one or two packages rows.
+
+    num_parcels = 1 uses a single row sized from the shipment totals.
+    num_parcels >= 2 uses the largest parcel exactly (quantity 1) and puts
+    the remaining parcels in a second row. The fallback is the single row.
+    """
+    count = int(row["num_parcels"])
+    total_volume = Decimal(row["total_volume_m3"])
+    total_weight = Decimal(row["total_weight_kg"])
+    length = Decimal(row["largest_parcel_L_cm"])
+    width = Decimal(row["largest_parcel_W_cm"])
+    height = Decimal(row["largest_parcel_H_cm"])
+    if count < 1:
+        raise ValueError("num_parcels must be at least 1")
+    if min(length, width, height) <= 0:
+        raise ValueError("largest parcel dimensions must be positive")
+    if total_volume <= 0 or total_weight <= 0:
+        raise ValueError("total volume and weight must be positive")
+
+    fragile = row.get("fragile", "0") == "1"
+    if count == 1:
+        specs = [_single_row(_description(fragile, False), count, total_volume, total_weight, length, width, height)]
+    else:
+        specs = _two_rows(fragile, count, total_volume, total_weight, length, width, height)
+        if specs is None:
+            specs = [_single_row(_description(fragile, False), count, total_volume, total_weight, length, width, height)]
+
+    for spec in specs:
+        if spec.quantity < 1:
+            raise ValueError("quantity must be at least 1")
+        if min(spec.length_cm, spec.width_cm, spec.height_cm, spec.weight_kg) <= 0:
+            raise ValueError("package size and weight must be positive")
+        if spec.length_cm > length or spec.width_cm > width or spec.height_cm > height:
+            raise ValueError("a package exceeds the largest parcel")
+    return specs
+
+
+def package_deviation(row: dict[str, str], specs: list[PackageSpec]) -> tuple[Decimal, Decimal, Decimal]:
+    """Return (volume error m3, weight error kg, volume error after round-to-3-decimals)."""
+    stored_volume = sum((spec.volume_m3() for spec in specs), Decimal(0))
+    stored_weight = sum((spec.weight_kg * spec.quantity for spec in specs), Decimal(0))
+    csv_volume = Decimal(row["total_volume_m3"])
+    csv_weight = Decimal(row["total_weight_kg"])
+    rounded_volume = stored_volume.quantize(THOUSANDTH, rounding=ROUND_HALF_UP)
+    return (
+        abs(stored_volume - csv_volume),
+        abs(stored_weight - csv_weight),
+        abs(rounded_volume - csv_volume),
+    )
+
+
+def read_csv(path: Path) -> list[dict[str, str]]:
+    with path.open(newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+def compute_shift(carrier_rows: list[dict[str, str]], shipment_rows: list[dict[str, str]]) -> timedelta:
+    """Move every stored date by the same amount, onto tomorrow or later."""
+    dates = [date.fromisoformat(row["departure_date"]) for row in carrier_rows]
+    dates += [date.fromisoformat(row["arrival_date"]) for row in carrier_rows]
+    dates += [date.fromisoformat(row["pickup_earliest"]) for row in shipment_rows]
+    earliest = min(dates)
+    delta = (date.today() + timedelta(days=1)) - earliest
+    if delta < timedelta(0):
+        return timedelta(0)
+    return delta
+
+
+def require_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        print(f"Missing {name}. Copy .env.example to .env and fill it in.", file=sys.stderr)
+        raise SystemExit(1)
+    return value
+
+
+def assert_dev_target() -> None:
+    target = os.environ.get("SEED_TARGET", "").strip()
+    if target != "dev":
+        print(
+            "Refusing to run: set SEED_TARGET=dev. This script is for the development project only.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+
+def make_client() -> Any:
+    url = require_env("SUPABASE_URL")
+    key = require_env("SUPABASE_SERVICE_ROLE_KEY")
+    # The service-role key bypasses RLS. Do not use it in a frontend.
+    return create_client(url, key)
+
+
+def check_connection(client: Any) -> None:
+    """Fail before creating users if the URL or key cannot read the project."""
+    client.table("profiles").select("id").limit(1).execute()
+
+
+def chunked(values: list[str], size: int = 100) -> list[list[str]]:
+    return [values[start : start + size] for start in range(0, len(values), size)]
+
+
+def select_where_in(client: Any, table: str, columns: str, column: str, ids: list[str]) -> list[dict[str, Any]]:
+    """Read matching rows, one page at a time. The API caps a response at 1000 rows."""
+    found: list[dict[str, Any]] = []
+    for group in chunked(ids):
+        start = 0
+        while True:
+            result = (
+                client.table(table)
+                .select(columns)
+                .in_(column, group)
+                .range(start, start + 999)
+                .execute()
+            )
+            batch = result.data or []
+            found.extend(batch)
+            if len(batch) < 1000:
+                break
+            start += 1000
+    return found
+
+
+def update_null_where_in(client: Any, table: str, column: str, ids: list[str]) -> None:
+    for group in chunked(ids):
+        client.table(table).update({column: None}).in_(column, group).execute()
+
+
+def delete_where_in(client: Any, table: str, column: str, ids: list[str]) -> None:
+    for group in chunked(ids):
+        client.table(table).delete().in_(column, group).execute()
+
+
+def users_from_list_result(batch: Any) -> list[Any]:
+    """list_users has returned either a list or an object with a users attribute."""
+    if isinstance(batch, list):
+        return batch
+    users = getattr(batch, "users", None)
+    if users is None and isinstance(batch, dict):
+        users = batch.get("users", [])
+    return list(users or [])
+
+
+def list_all_users(client: Any) -> list[Any]:
+    found: list[Any] = []
+    page = 1
+    per_page = 200
+    while True:
+        batch = client.auth.admin.list_users(page=page, per_page=per_page)
+        chunk = users_from_list_result(batch)
+        if not chunk:
+            break
+        found.extend(chunk)
+        if len(chunk) < per_page:
+            break
+        page += 1
+    return found
+
+
+def user_email(user: Any) -> str:
+    email = getattr(user, "email", None)
+    if email is None and isinstance(user, dict):
+        email = user.get("email")
+    return email or ""
+
+
+def user_id(user: Any) -> str:
+    value = getattr(user, "id", None)
+    if value is None and isinstance(user, dict):
+        value = user["id"]
+    return str(value)
+
+
+def is_seed_email(email: str) -> bool:
+    return email.lower().endswith(SEED_DOMAIN)
+
+
+def reset_seed_data(client: Any, users: list[Any]) -> None:
+    """Delete @cargofit.test users after clearing the foreign keys that block a cascade.
+
+    accepted_offer_id has no ON DELETE action, so an accepted offer cannot be
+    removed while a request still points at it. trips.vehicle_id is
+    ON DELETE RESTRICT, so a vehicle cannot be removed while a trip points
+    at it. Deleting the auth user cascades to the profile, and that profile
+    delete reaches both tables, so the plain cascade can fail. Rows are
+    removed in an order those two keys allow. Only seed users are touched.
+    """
+    seed_users = [user for user in users if is_seed_email(user_email(user))]
+    ids = [user_id(user) for user in seed_users]
+    if not ids:
+        print("No @cargofit.test users to delete.")
+        return
+
+    requests = select_where_in(client, "shipment_requests", "id", "customer_id", ids)
+    request_ids = [row["id"] for row in requests]
+    carrier_offers = select_where_in(client, "offers", "id", "carrier_id", ids)
+    request_offers = select_where_in(client, "offers", "id", "request_id", request_ids) if request_ids else []
+    offer_ids = list(dict.fromkeys([row["id"] for row in carrier_offers + request_offers]))
+
+    if offer_ids:
+        update_null_where_in(client, "shipment_requests", "accepted_offer_id", offer_ids)
+    update_null_where_in(client, "shipment_requests", "cancelled_by", ids)
+    update_null_where_in(client, "status_history", "changed_by", ids)
+    delete_where_in(client, "offers", "id", offer_ids)
+    delete_where_in(client, "trips", "carrier_id", ids)
+    delete_where_in(client, "vehicles", "carrier_id", ids)
+    delete_where_in(client, "shipment_requests", "customer_id", ids)
+
+    for seed_id in ids:
+        # Hard-delete so the same email can be created again. The default is a hard delete.
+        client.auth.admin.delete_user(seed_id)
+    print(f"Deleted {len(ids)} @cargofit.test users.")
+
+
+def create_seed_user(client: Any, email: str, password: str, full_name: str, phone: str, role: str) -> str:
+    """Create one auth user. handle_new_user inserts the matching profile."""
+    created = client.auth.admin.create_user(
+        {
+            "email": email,
+            "password": password,
+            "email_confirm": True,
+            "user_metadata": {
+                "full_name": full_name,
+                "phone": phone,
+                "role": role,
+            },
+        }
+    )
+    account = getattr(created, "user", created)
+    created_id = str(account.id)
+    profile = client.table("profiles").select("id, role").eq("id", created_id).limit(1).execute()
+    rows = profile.data or []
+    if not rows:
+        raise RuntimeError("handle_new_user did not create a profile")
+    if rows[0]["role"] != role:
+        raise RuntimeError(f"profile role is {rows[0]['role']}, expected {role}")
+    return created_id
+
+
+def seed_users(client: Any, password: str, summary: Summary) -> tuple[dict[int, str], dict[int, str]]:
+    """Return ({1..20: customer uuid}, {1..30: carrier uuid}). Missing numbers were skipped."""
+    customers: dict[int, str] = {}
+    carriers: dict[int, str] = {}
+    for number in range(1, CUSTOMER_COUNT + 1):
+        email = f"customer{number:02d}{SEED_DOMAIN}"
+        try:
+            customers[number] = create_seed_user(
+                client,
+                email,
+                password,
+                f"Test Customer {number:02d}",
+                f"051{number:07d}",
+                "customer",
+            )
+            summary.customers += 1
+        except Exception as exc:  # a bad row is logged; the rest of the seed continues
+            summary.skipped.append(f"{email}: {short_error(exc)}")
+    for number in range(1, CARRIER_COUNT + 1):
+        email = f"carrier{number:02d}{SEED_DOMAIN}"
+        try:
+            carriers[number] = create_seed_user(
+                client,
+                email,
+                password,
+                f"Test Carrier {number:02d}",
+                f"052{number:07d}",
+                "carrier",
+            )
+            summary.carriers += 1
+        except Exception as exc:
+            summary.skipped.append(f"{email}: {short_error(exc)}")
+    return customers, carriers
+
+
+def cargo_for(vehicle_type: str) -> tuple[Decimal, Decimal, Decimal]:
+    try:
+        return VEHICLE_CARGO_CM[vehicle_type]
+    except KeyError as exc:
+        raise ValueError(f"unknown vehicle_type {vehicle_type}") from exc
+
+
+def trip_problem(
+    row: dict[str, str],
+    cargo: tuple[Decimal, Decimal, Decimal],
+    departure: date,
+    arrival: date,
+) -> str | None:
+    """Return a reason to skip this carrier, or None when the row can be inserted."""
+    origin = row["route_origin"].strip()
+    destination = row["route_destination"].strip()
+    if not origin or not destination:
+        return "origin or destination is empty"
+    if origin == destination:
+        return "origin_city equals destination_city"
+    if arrival < departure:
+        return "arrival_date is before departure_date"
+    if departure < date.today():
+        return "departure_date is in the past"
+    available_weight = Decimal(row["available_weight_kg"])
+    available_volume = Decimal(row["available_volume_m3"])
+    payload = Decimal(row["capacity_weight_kg"])
+    if available_weight < 0 or available_volume < 0:
+        return "available capacity is negative"
+    if payload <= 0:
+        return "capacity_weight_kg must be positive"
+    if available_weight > payload:
+        return "available weight exceeds the vehicle payload"
+    length, width, height = cargo
+    cargo_volume = length * width * height / Decimal(1_000_000)
+    if available_volume > cargo_volume:
+        return "available volume exceeds the vehicle cargo space"
+    return None
+
+
+def seed_carriers(
+    client: Any,
+    rows: list[dict[str, str]],
+    carrier_ids: dict[int, str],
+    shift: timedelta,
+    summary: Summary,
+) -> None:
+    for number, row in enumerate(rows, start=1):
+        label = row.get("carrier_id") or f"CAR-{number:03d}"
+        carrier_id = carrier_ids.get(number)
+        if carrier_id is None:
+            summary.skipped.append(f"{label}: carrier user was not created")
+            continue
+        try:
+            cargo = cargo_for(row["vehicle_type"].strip())
+            departure = date.fromisoformat(row["departure_date"]) + shift
+            arrival = date.fromisoformat(row["arrival_date"]) + shift
+            reason = trip_problem(row, cargo, departure, arrival)
+            if reason:
+                raise ValueError(reason)
+            length, width, height = cargo
+            vehicle = insert_row(
+                client,
+                "vehicles",
+                {
+                    "carrier_id": carrier_id,
+                    "vehicle_type": row["vehicle_type"].strip(),
+                    "plate_number": f"TST-{number:04d}",
+                    "cargo_length_cm": format(length, "f"),
+                    "cargo_width_cm": format(width, "f"),
+                    "cargo_height_cm": format(height, "f"),
+                    "max_payload_kg": row["capacity_weight_kg"],
+                },
+            )
+            summary.vehicles += 1
+            insert_row(
+                client,
+                "trips",
+                {
+                    "carrier_id": carrier_id,
+                    "vehicle_id": vehicle["id"],
+                    "origin_city": row["route_origin"].strip(),
+                    "destination_city": row["route_destination"].strip(),
+                    "departure_date": departure.isoformat(),
+                    "arrival_date": arrival.isoformat(),
+                    "available_weight_kg": row["available_weight_kg"],
+                    "available_volume_m3": row["available_volume_m3"],
+                    "status": "active",
+                },
+            )
+            summary.trips += 1
+        except Exception as exc:
+            summary.skipped.append(f"{label}: {short_error(exc)}")
+
+
+def seed_shipments(
+    client: Any,
+    rows: list[dict[str, str]],
+    customer_ids: dict[int, str],
+    shift: timedelta,
+    summary: Summary,
+) -> None:
+    for index, row in enumerate(rows):
+        label = row.get("shipment_id") or f"SHP-{index + 1:04d}"
+        customer_number = (index % CUSTOMER_COUNT) + 1
+        customer_id = customer_ids.get(customer_number)
+        if customer_id is None:
+            summary.skipped.append(f"{label}: customer {customer_number:02d} was not created")
+            continue
+        try:
+            specs = build_packages(row)
+            origin = row["origin"].strip()
+            destination = row["destination"].strip()
+            pickup_address = f"1 Pickup Road, {origin}"
+            destination_address = f"1 Delivery Road, {destination}"
+            pickup_date = date.fromisoformat(row["pickup_earliest"]) + shift
+            if not origin or not destination:
+                raise ValueError("origin or destination is empty")
+            if pickup_address == destination_address:
+                raise ValueError("pickup_address equals destination_address")
+            if pickup_date < date.today():
+                raise ValueError("preferred pickup date is in the past")
+
+            # status stays at the default 'open'. No offer is inserted.
+            request = insert_row(
+                client,
+                "shipment_requests",
+                {
+                    "customer_id": customer_id,
+                    "pickup_address": pickup_address,
+                    "pickup_city": origin,
+                    "destination_address": destination_address,
+                    "destination_city": destination,
+                    "preferred_pickup_date": pickup_date.isoformat(),
+                },
+            )
+            summary.requests += 1
+            for spec in specs:
+                insert_row(
+                    client,
+                    "packages",
+                    {
+                        "request_id": request["id"],
+                        "description": spec.description,
+                        "length_cm": format(spec.length_cm, "f"),
+                        "width_cm": format(spec.width_cm, "f"),
+                        "height_cm": format(spec.height_cm, "f"),
+                        "weight_kg": format(spec.weight_kg, "f"),
+                        "quantity": spec.quantity,
+                        "dimension_source": "manual",
+                    },
+                )
+                summary.packages += 1
+            volume_error, weight_error, rounded_error = package_deviation(row, specs)
+            note_deviation(summary, label, volume_error, weight_error, rounded_error)
+        except Exception as exc:
+            summary.skipped.append(f"{label}: {short_error(exc)}")
+
+
+def note_deviation(
+    summary: Summary,
+    label: str,
+    volume_error: Decimal,
+    weight_error: Decimal,
+    rounded_error: Decimal,
+) -> None:
+    if volume_error > summary.max_volume_deviation:
+        summary.max_volume_deviation = volume_error
+        summary.max_volume_row = label
+    if weight_error > summary.max_weight_deviation:
+        summary.max_weight_deviation = weight_error
+        summary.max_weight_row = label
+    if rounded_error > summary.max_volume_rounded_deviation:
+        summary.max_volume_rounded_deviation = rounded_error
+
+
+def insert_row(client: Any, table: str, payload: dict[str, Any]) -> dict[str, Any]:
+    result = client.table(table).insert(payload).execute()
+    if not result.data:
+        raise RuntimeError(f"insert into {table} returned no row")
+    return result.data[0]
+
+
+def short_error(exc: Exception) -> str:
+    message = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
+    return message[:300]
+
+
+def print_summary(summary: Summary) -> None:
+    user_total = summary.customers + summary.carriers
+    print()
+    print("Seed summary")
+    print(f"  users:     {user_total} ({summary.customers} customers, {summary.carriers} carriers)")
+    print(f"  vehicles:  {summary.vehicles}")
+    print(f"  trips:     {summary.trips}")
+    print(f"  requests:  {summary.requests}")
+    print(f"  packages:  {summary.packages}")
+    print(f"  skipped:   {len(summary.skipped)}")
+    for line in summary.skipped:
+        print(f"    - {line}")
+    print(f"  max |volume - csv|:          {summary.max_volume_deviation} m3 ({summary.max_volume_row or 'n/a'})")
+    print(f"  max |round(volume, 3) - csv|: {summary.max_volume_rounded_deviation} m3")
+    print(f"  max |weight - csv|:          {summary.max_weight_deviation} kg ({summary.max_weight_row or 'n/a'})")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Seed the CARGOFIT development database.")
+    parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Delete existing @cargofit.test users and their rows before seeding.",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    load_dotenv(ROOT / ".env")
+    assert_dev_target()
+    args = parse_args()
+    # Read the password here so it is never written into source code.
+    password = require_env("SEED_USER_PASSWORD")
+    client = make_client()
+    check_connection(client)
+
+    existing = list_all_users(client)
+    seed_existing = [user for user in existing if is_seed_email(user_email(user))]
+    if seed_existing and not args.reset:
+        print(
+            "Seed users (@cargofit.test) already exist. Re-run with --reset to replace them.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if args.reset:
+        reset_seed_data(client, existing)
+
+    carrier_rows = read_csv(DATA_DIR / "carriers_simulated.csv")[:CARRIER_COUNT]
+    shipment_rows = read_csv(DATA_DIR / "shipments_simulated.csv")[:SHIPMENT_COUNT]
+    if len(carrier_rows) < CARRIER_COUNT or len(shipment_rows) < SHIPMENT_COUNT:
+        print("The simulated CSVs do not have enough rows.", file=sys.stderr)
+        raise SystemExit(1)
+
+    shift = compute_shift(carrier_rows, shipment_rows)
+    print(f"Date shift: {shift.days} day(s). Every stored date moves forward by that many days.")
+
+    summary = Summary()
+    customer_ids, carrier_ids = seed_users(client, password, summary)
+    seed_carriers(client, carrier_rows, carrier_ids, shift, summary)
+    seed_shipments(client, shipment_rows, customer_ids, shift, summary)
+    print_summary(summary)
+
+
+if __name__ == "__main__":
+    main()

@@ -6,8 +6,11 @@ match the tables one-to-one, so this script reshapes them.
 Users
     Profiles reference auth.users. The script creates test users with the
     Auth Admin API and puts full_name, phone, and role in user_metadata.
-    The handle_new_user trigger inserts the profiles row. This script does
-    not write to profiles or to the auth tables itself.
+    A carrier also gets license_number (TGA-TEST-0001 upward). The
+    handle_new_user trigger inserts the profiles row. Carriers 01–25 are
+    then marked verified with a service-role update; license_verified_by
+    stays null. Carriers 26–30 stay unverified. The script does not write
+    to the auth tables itself.
 
 Carriers (first 30 CSV rows)
     One vehicle and one active trip per carrier. The plate is TST-0001
@@ -37,17 +40,29 @@ Safety
     foreign keys allow.
 
 A row that would break a CHECK constraint or a trigger is skipped and
-logged. The run ends with a count of what was inserted and what was skipped.
+logged. A carrier or shipment whose city is not in public.cities is
+skipped and logged. The run ends with a count of what was inserted and
+what was skipped.
+
+Demo matches
+    The first 10 trips each get one extra open request, assigned to
+    customers 01–10. Pickup and destination match the trip, except trips
+    1–3, which use the nearest other city within 100 km of the origin when
+    one exists. preferred_pickup_date is the day before departure. The
+    first trip that starts in Jeddah gets one further request with pickup
+    Makkah, for customer 11. These requests belong to seed customers, so
+    --reset deletes them with the other seed requests.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import math
 import os
 import sys
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -61,7 +76,14 @@ DATA_DIR = ROOT / "seed" / "data"
 CUSTOMER_COUNT = 20
 CARRIER_COUNT = 30
 SHIPMENT_COUNT = 100
+VERIFIED_CARRIER_COUNT = 25
+DEMO_TRIP_COUNT = 10
+NEARBY_DEMO_TRIPS = 3
+# Same kilometre value as public.default_match_radius_km().
+NEARBY_RADIUS_KM = 100.0
+JEDDAH_EXAMPLE_CUSTOMER = 11
 SEED_DOMAIN = "@cargofit.test"
+DEMO_DESCRIPTION = "Simulated parcel (demo match)"
 
 # Box in centimetres. The product divided by 1_000_000 is the CSV capacity.
 VEHICLE_CARGO_CM: dict[str, tuple[Decimal, Decimal, Decimal]] = {
@@ -92,6 +114,20 @@ class PackageSpec:
 
 
 @dataclass
+class SeededTrip:
+    """One carrier trip that was inserted, used to build demo-match requests."""
+
+    number: int
+    label: str
+    origin: str
+    destination: str
+    departure: date
+    available_weight_kg: Decimal
+    available_volume_m3: Decimal
+    cargo: tuple[Decimal, Decimal, Decimal]
+
+
+@dataclass
 class Summary:
     customers: int = 0
     carriers: int = 0
@@ -99,6 +135,8 @@ class Summary:
     trips: int = 0
     requests: int = 0
     packages: int = 0
+    demo_matches: int = 0
+    jeddah_example: str = ""
     skipped: list[str] = field(default_factory=list)
     max_volume_deviation: Decimal = Decimal(0)
     max_weight_deviation: Decimal = Decimal(0)
@@ -398,6 +436,8 @@ def reset_seed_data(client: Any, users: list[Any]) -> None:
     at it. Deleting the auth user cascades to the profile, and that profile
     delete reaches both tables, so the plain cascade can fail. Rows are
     removed in an order those two keys allow. Only seed users are touched.
+    Demo-match requests belong to seed customers, so deleting those
+    customers removes the requests. Packages and status history cascade.
     """
     seed_users = [user for user in users if is_seed_email(user_email(user))]
     ids = [user_id(user) for user in seed_users]
@@ -426,29 +466,55 @@ def reset_seed_data(client: Any, users: list[Any]) -> None:
     print(f"Deleted {len(ids)} @cargofit.test users.")
 
 
-def create_seed_user(client: Any, email: str, password: str, full_name: str, phone: str, role: str) -> str:
+def create_seed_user(
+    client: Any,
+    email: str,
+    password: str,
+    full_name: str,
+    phone: str,
+    role: str,
+    license_number: str | None = None,
+) -> str:
     """Create one auth user. handle_new_user inserts the matching profile."""
+    metadata: dict[str, str] = {
+        "full_name": full_name,
+        "phone": phone,
+        "role": role,
+    }
+    if license_number is not None:
+        metadata["license_number"] = license_number
     created = client.auth.admin.create_user(
         {
             "email": email,
             "password": password,
             "email_confirm": True,
-            "user_metadata": {
-                "full_name": full_name,
-                "phone": phone,
-                "role": role,
-            },
+            "user_metadata": metadata,
         }
     )
     account = getattr(created, "user", created)
     created_id = str(account.id)
-    profile = client.table("profiles").select("id, role").eq("id", created_id).limit(1).execute()
+    profile = (
+        client.table("profiles")
+        .select("id, role, license_number")
+        .eq("id", created_id)
+        .limit(1)
+        .execute()
+    )
     rows = profile.data or []
     if not rows:
         raise RuntimeError("handle_new_user did not create a profile")
     if rows[0]["role"] != role:
         raise RuntimeError(f"profile role is {rows[0]['role']}, expected {role}")
+    if license_number is not None and rows[0].get("license_number") != license_number:
+        raise RuntimeError("handle_new_user did not store license_number")
     return created_id
+
+
+def mark_license_verified(client: Any, carrier_id: str) -> None:
+    """Record verification. The service role has no auth.uid(), so the profile trigger allows it."""
+    client.table("profiles").update(
+        {"license_verified_at": datetime.now(timezone.utc).isoformat()}
+    ).eq("id", carrier_id).execute()
 
 
 def seed_users(client: Any, password: str, summary: Summary) -> tuple[dict[int, str], dict[int, str]]:
@@ -472,14 +538,18 @@ def seed_users(client: Any, password: str, summary: Summary) -> tuple[dict[int, 
     for number in range(1, CARRIER_COUNT + 1):
         email = f"carrier{number:02d}{SEED_DOMAIN}"
         try:
-            carriers[number] = create_seed_user(
+            created_id = create_seed_user(
                 client,
                 email,
                 password,
                 f"Test Carrier {number:02d}",
                 f"052{number:07d}",
                 "carrier",
+                license_number=f"TGA-TEST-{number:04d}",
             )
+            if number <= VERIFIED_CARRIER_COUNT:
+                mark_license_verified(client, created_id)
+            carriers[number] = created_id
             summary.carriers += 1
         except Exception as exc:
             summary.skipped.append(f"{email}: {short_error(exc)}")
@@ -498,12 +568,15 @@ def trip_problem(
     cargo: tuple[Decimal, Decimal, Decimal],
     departure: date,
     arrival: date,
+    known_cities: set[str],
 ) -> str | None:
     """Return a reason to skip this carrier, or None when the row can be inserted."""
     origin = row["route_origin"].strip()
     destination = row["route_destination"].strip()
     if not origin or not destination:
         return "origin or destination is empty"
+    if origin.lower() not in known_cities or destination.lower() not in known_cities:
+        return "city is not in the cities table"
     if origin == destination:
         return "origin_city equals destination_city"
     if arrival < departure:
@@ -531,8 +604,10 @@ def seed_carriers(
     rows: list[dict[str, str]],
     carrier_ids: dict[int, str],
     shift: timedelta,
+    known_cities: set[str],
     summary: Summary,
-) -> None:
+) -> list[SeededTrip]:
+    seeded: list[SeededTrip] = []
     for number, row in enumerate(rows, start=1):
         label = row.get("carrier_id") or f"CAR-{number:03d}"
         carrier_id = carrier_ids.get(number)
@@ -543,7 +618,7 @@ def seed_carriers(
             cargo = cargo_for(row["vehicle_type"].strip())
             departure = date.fromisoformat(row["departure_date"]) + shift
             arrival = date.fromisoformat(row["arrival_date"]) + shift
-            reason = trip_problem(row, cargo, departure, arrival)
+            reason = trip_problem(row, cargo, departure, arrival, known_cities)
             if reason:
                 raise ValueError(reason)
             length, width, height = cargo
@@ -577,8 +652,21 @@ def seed_carriers(
                 },
             )
             summary.trips += 1
+            seeded.append(
+                SeededTrip(
+                    number=number,
+                    label=label,
+                    origin=row["route_origin"].strip(),
+                    destination=row["route_destination"].strip(),
+                    departure=departure,
+                    available_weight_kg=Decimal(row["available_weight_kg"]),
+                    available_volume_m3=Decimal(row["available_volume_m3"]),
+                    cargo=cargo,
+                )
+            )
         except Exception as exc:
             summary.skipped.append(f"{label}: {short_error(exc)}")
+    return seeded
 
 
 def seed_shipments(
@@ -586,6 +674,7 @@ def seed_shipments(
     rows: list[dict[str, str]],
     customer_ids: dict[int, str],
     shift: timedelta,
+    known_cities: set[str],
     summary: Summary,
 ) -> None:
     for index, row in enumerate(rows):
@@ -604,6 +693,8 @@ def seed_shipments(
             pickup_date = date.fromisoformat(row["pickup_earliest"]) + shift
             if not origin or not destination:
                 raise ValueError("origin or destination is empty")
+            if origin.lower() not in known_cities or destination.lower() not in known_cities:
+                raise ValueError("city is not in the cities table")
             if pickup_address == destination_address:
                 raise ValueError("pickup_address equals destination_address")
             if pickup_date < date.today():
@@ -674,6 +765,195 @@ def short_error(exc: Exception) -> str:
     return message[:300]
 
 
+def load_cities(client: Any) -> list[dict[str, Any]]:
+    result = client.table("cities").select("name_en, lat, lng").order("id").execute()
+    return list(result.data or [])
+
+
+def city_name_set(cities: list[dict[str, Any]]) -> set[str]:
+    return {str(row["name_en"]).strip().lower() for row in cities}
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Kilometres between two points. Same 6371 km radius as city_distance_km."""
+    radius = 6371.0
+    p1, lng1_rad, p2, lng2_rad = (math.radians(value) for value in (lat1, lng1, lat2, lng2))
+    dlat = p2 - p1
+    dlng = lng2_rad - lng1_rad
+    chord = math.sin(dlat / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlng / 2) ** 2
+    return radius * 2 * math.asin(min(1.0, math.sqrt(chord)))
+
+
+def nearest_city_within(
+    origin: str,
+    destination: str,
+    cities: list[dict[str, Any]],
+    radius_km: float,
+) -> str | None:
+    """Nearest other city within radius_km of origin, excluding the destination."""
+    origin_row = next(
+        (row for row in cities if str(row["name_en"]).strip().lower() == origin.strip().lower()),
+        None,
+    )
+    if origin_row is None:
+        return None
+    best_name: str | None = None
+    best_distance: float | None = None
+    origin_lat = float(origin_row["lat"])
+    origin_lng = float(origin_row["lng"])
+    blocked = {origin.strip().lower(), destination.strip().lower()}
+    for row in cities:
+        name = str(row["name_en"]).strip()
+        if name.lower() in blocked:
+            continue
+        distance = haversine_km(origin_lat, origin_lng, float(row["lat"]), float(row["lng"]))
+        if distance <= radius_km and (best_distance is None or distance < best_distance):
+            best_distance = distance
+            best_name = name
+    return best_name
+
+
+def box_fits(
+    length: Decimal,
+    width: Decimal,
+    height: Decimal,
+    cargo_length: Decimal,
+    cargo_width: Decimal,
+    cargo_height: Decimal,
+) -> bool:
+    """Same orientation check as public.package_fits."""
+    sides = (length, width, height)
+    cargo = (cargo_length, cargo_width, cargo_height)
+    return (
+        min(sides) <= min(cargo)
+        and (sum(sides) - min(sides) - max(sides)) <= (sum(cargo) - min(cargo) - max(cargo))
+        and max(sides) <= max(cargo)
+    )
+
+
+def demo_packages_fit(count: int, trip: SeededTrip) -> bool:
+    side = Decimal("20.0")
+    weight = Decimal("1.0")
+    cargo_length, cargo_width, cargo_height = trip.cargo
+    if not box_fits(side, side, side, cargo_length, cargo_width, cargo_height):
+        return False
+    total_weight = weight * Decimal(count)
+    total_volume = side * side * side / Decimal(1_000_000) * Decimal(count)
+    return total_weight <= trip.available_weight_kg and total_volume <= trip.available_volume_m3
+
+
+def add_demo_request(
+    client: Any,
+    trip: SeededTrip,
+    pickup_city: str,
+    customer_id: str | None,
+    summary: Summary,
+    label: str,
+) -> bool:
+    """Insert one open demo request. Returns True when the request and its packages land."""
+    if customer_id is None:
+        summary.skipped.append(f"{label}: customer was not created")
+        return False
+    try:
+        pickup_address = f"1 Pickup Road, {pickup_city}"
+        destination_address = f"1 Delivery Road, {trip.destination}"
+        pickup_date = trip.departure - timedelta(days=1)
+        if pickup_address == destination_address:
+            raise ValueError("pickup_address equals destination_address")
+        if pickup_date < date.today():
+            raise ValueError("preferred pickup date is in the past")
+        count = ((trip.number - 1) % 3) + 1
+        if not demo_packages_fit(count, trip):
+            raise ValueError("demo packages do not fit the trip")
+        request = insert_row(
+            client,
+            "shipment_requests",
+            {
+                "customer_id": customer_id,
+                "pickup_address": pickup_address,
+                "pickup_city": pickup_city,
+                "destination_address": destination_address,
+                "destination_city": trip.destination,
+                "preferred_pickup_date": pickup_date.isoformat(),
+            },
+        )
+        summary.requests += 1
+        for _ in range(count):
+            insert_row(
+                client,
+                "packages",
+                {
+                    "request_id": request["id"],
+                    "description": DEMO_DESCRIPTION,
+                    "length_cm": "20.0",
+                    "width_cm": "20.0",
+                    "height_cm": "20.0",
+                    "weight_kg": "1.0",
+                    "quantity": 1,
+                    "dimension_source": "manual",
+                },
+            )
+            summary.packages += 1
+        summary.demo_matches += 1
+        return True
+    except Exception as exc:
+        summary.skipped.append(f"{label}: {short_error(exc)}")
+        return False
+
+
+def seed_demo_matches(
+    client: Any,
+    trips: list[SeededTrip],
+    customer_ids: dict[int, str],
+    cities: list[dict[str, Any]],
+    summary: Summary,
+) -> None:
+    """Extra open requests that satisfy the radius and date rules."""
+    by_number = {trip.number: trip for trip in trips}
+    for number in range(1, DEMO_TRIP_COUNT + 1):
+        trip = by_number.get(number)
+        if trip is None:
+            summary.skipped.append(f"demo match {number:02d}: trip was not created")
+            continue
+        pickup = trip.origin
+        if number <= NEARBY_DEMO_TRIPS:
+            nearby = nearest_city_within(trip.origin, trip.destination, cities, NEARBY_RADIUS_KM)
+            if nearby:
+                pickup = nearby
+        add_demo_request(
+            client,
+            trip,
+            pickup,
+            customer_ids.get(number),
+            summary,
+            f"demo {trip.label}",
+        )
+
+    jeddah = next(
+        (trip for trip in sorted(trips, key=lambda item: item.number) if trip.origin.strip().lower() == "jeddah"),
+        None,
+    )
+    if jeddah is None:
+        summary.jeddah_example = "none"
+        return
+    if "makkah" not in city_name_set(cities):
+        summary.skipped.append(f"demo {jeddah.label} Makkah: Makkah is not in the cities table")
+        summary.jeddah_example = "skipped"
+        return
+    created = add_demo_request(
+        client,
+        jeddah,
+        "Makkah",
+        customer_ids.get(JEDDAH_EXAMPLE_CUSTOMER),
+        summary,
+        f"demo {jeddah.label} Makkah",
+    )
+    if created:
+        summary.jeddah_example = f"Makkah pickup for {jeddah.label} ({jeddah.origin} to {jeddah.destination})"
+    else:
+        summary.jeddah_example = "skipped"
+
+
 def print_summary(summary: Summary) -> None:
     user_total = summary.customers + summary.carriers
     print()
@@ -683,6 +963,8 @@ def print_summary(summary: Summary) -> None:
     print(f"  trips:     {summary.trips}")
     print(f"  requests:  {summary.requests}")
     print(f"  packages:  {summary.packages}")
+    print(f"  demo matches: {summary.demo_matches}")
+    print(f"  jeddah nearby example: {summary.jeddah_example or 'none'}")
     print(f"  skipped:   {len(summary.skipped)}")
     for line in summary.skipped:
         print(f"    - {line}")
@@ -709,6 +991,9 @@ def main() -> None:
     password = require_env("SEED_USER_PASSWORD")
     client = make_client()
     check_connection(client)
+    # Fail before creating or deleting users when the cities migration is missing.
+    cities = load_cities(client)
+    known_cities = city_name_set(cities)
 
     existing = list_all_users(client)
     seed_existing = [user for user in existing if is_seed_email(user_email(user))]
@@ -732,8 +1017,9 @@ def main() -> None:
 
     summary = Summary()
     customer_ids, carrier_ids = seed_users(client, password, summary)
-    seed_carriers(client, carrier_rows, carrier_ids, shift, summary)
-    seed_shipments(client, shipment_rows, customer_ids, shift, summary)
+    seeded_trips = seed_carriers(client, carrier_rows, carrier_ids, shift, known_cities, summary)
+    seed_shipments(client, shipment_rows, customer_ids, shift, known_cities, summary)
+    seed_demo_matches(client, seeded_trips, customer_ids, cities, summary)
     print_summary(summary)
 
 

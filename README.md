@@ -54,6 +54,7 @@ Fill in `.env`:
 
 - `SUPABASE_URL` — the project URL
 - `SUPABASE_SERVICE_ROLE_KEY` — the service role key (Project Settings → API)
+- `SUPABASE_ANON_KEY` — the anon key (Project Settings → API). Used only for the workflow-scenarios step, which signs in as each test user so `auth.uid()` is set.
 - `SEED_USER_PASSWORD` — one shared password for the test users
 - `SEED_TARGET` — the word `dev`
 
@@ -62,9 +63,10 @@ Then:
 ```bash
 python seed/seed.py
 python seed/seed.py --reset
+python seed/seed.py --scenarios-only
 ```
 
-The first command loads the data. If users ending in `@cargofit.test` already exist, it stops. `--reset` deletes only those users (and their vehicles, trips, requests, and packages, including demo-match requests) and loads the data again.
+The first command loads the data, then runs the workflow scenarios. If users ending in `@cargofit.test` already exist, it stops. `--reset` deletes only those users (and their vehicles, trips, requests, offers, and packages, including demo-match requests and scenario rows) and loads the data again, then runs the scenarios. `--scenarios-only` runs only the scenarios on an already seeded database; it skips any chosen request that is no longer `open`. Do not combine `--reset` with `--scenarios-only`.
 
 What it creates:
 
@@ -75,7 +77,27 @@ What it creates:
 - one extra open demo-match request for each of the first 10 trips (customers 01–10). Trips 1–3 use the nearest other city within 100 km of the origin when one exists. With the current coordinates, trip 1 stays Hail → Tabuk, and trips 2 and 3 pick up in Unaizah.
 - one further demo-match request for the first trip that starts in Jeddah, with pickup Makkah and the same destination, assigned to customer 11. In the current CSV that trip is CAR-014, Jeddah → Riyadh.
 
-It does not create offers. Requests stay `open` so the team can test the real offer flow. The sign-up trigger creates each profile from the user metadata, including the carrier licence number. The new-request trigger writes the `open` history row. Demo packages use the description `Simulated parcel (demo match)`.
+The sign-up trigger creates each profile from the user metadata, including the carrier licence number. The new-request trigger writes the `open` history row. Demo packages use the description `Simulated parcel (demo match)`.
+
+### Workflow scenarios
+
+After the normal seed (also after `--reset`), the script signs in as the matching test users and moves selected demo-match requests through the same functions the apps use (`on_offer_created` via an `offers` insert, `accept_offer`, `set_transport_document`, `advance_shipment_status`, `cancel_request`). The service-role key is used only to find the demo rows. A scenario that fails is logged with the database error and skipped; the run does not crash. A summary table prints at the end (scenario, request id, route, final status).
+
+| Scenario | Request (trip, customer) | Carrier | Price (SAR) |
+| --- | --- | --- | --- |
+| offered | CAR-001, customer01 | carrier01 | 450 |
+| offered | CAR-002, customer02 | carrier02 | 780 |
+| confirmed | CAR-003, customer03 | carrier03 | 960 |
+| confirmed | CAR-004, customer04 | carrier04 | 620 |
+| confirmed, late | CAR-005, customer05 | carrier05 | 540 |
+| picked_up | CAR-006, customer06 | carrier06 | 1200 |
+| picked_up | CAR-007, customer07 | carrier07 | 1350 |
+| in_transit | CAR-008, customer08 | carrier08 | 480 |
+| in_transit | CAR-009, customer09 | carrier09 | 1100 |
+| delivered | CAR-010, customer10 | carrier10 | 1500 |
+| cancelled | CAR-014, customer11 (Makkah pickup) | — | — |
+
+Pickup times are 15:00 Asia/Riyadh on the trip’s departure day, except **confirmed, late**, which uses about 12 hours from now (so a later cancel would be marked late). The two **picked_up** rows set transport documents `ETD-TEST-0001` and `ETD-TEST-0002`. The **cancelled** row calls `cancel_request` while the request is still `open`, with reason `Customer no longer needs this shipment.` The other 100 shipment requests, and any demo matches not listed above, stay `open`.
 
 On the first 100 shipment rows, the stored package totals differ from the CSV by at most **0.006 m³** (after rounding to 3 decimals, which is what `request_totals` does) and **1.1 kg**. The script prints the actual maximum at the end of a run.
 
@@ -99,7 +121,7 @@ Every row in `seed/data/` is simulated. Read [seed/data/README.md](seed/data/REA
 
 ## Security
 
-`SUPABASE_SERVICE_ROLE_KEY` bypasses row level security. The seed script is the only thing in this repo that uses it, and only on your machine. Do not commit the key, do not put it in a frontend, and do not put it in the mobile app or the dashboard. `.env` is gitignored. Commit `.env.example` only.
+`SUPABASE_SERVICE_ROLE_KEY` bypasses row level security. The seed script is the only thing in this repo that uses it, and only on your machine. The workflow-scenarios step also needs `SUPABASE_ANON_KEY` so it can sign in as each test user; that key is safe for clients but still belongs only in local `.env` here. Do not commit either key, do not put the service-role key in a frontend, and do not put it in the mobile app or the dashboard. `.env` is gitignored. Commit `.env.example` only.
 
 ## Business rules
 

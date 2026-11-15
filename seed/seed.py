@@ -21,10 +21,11 @@ Shipments (first 100 CSV rows)
     One open shipment_request per row, assigned round-robin to the 20
     customers. For a shipment of one parcel, one packages row is written.
     For two or more parcels, two rows are written: the largest parcel
-    itself, then the remaining parcels combined with quantity. Offers are
-    not created, so every request stays open and the team can test the
-    real offer flow. The on_request_created trigger writes the open
-    history row; this script does not insert status_history.
+    itself, then the remaining parcels combined with quantity. The
+    on_request_created trigger writes the open history row; this script
+    does not insert status_history for those rows. After the normal seed,
+    the workflow-scenarios step moves selected demo-match requests through
+    the real offer and status functions (see seed_workflow_scenarios).
 
 Dates
     CSV dates are shifted by the same number of days so the earliest one
@@ -52,6 +53,14 @@ Demo matches
     first trip that starts in Jeddah gets one further request with pickup
     Makkah, for customer 11. These requests belong to seed customers, so
     --reset deletes them with the other seed requests.
+
+Workflow scenarios
+    After a normal seed (and after --reset), when SEED_TARGET=dev, selected
+    demo-match requests are moved through the real app functions. The
+    service-role client only finds the rows. Each insert and RPC uses a
+    separate anon-key client signed in as that test user. --scenarios-only
+    runs just that step on an already seeded database. --reset still
+    removes the offers and status changes with the rest of the seed data.
 """
 
 from __future__ import annotations
@@ -84,6 +93,10 @@ NEARBY_RADIUS_KM = 100.0
 JEDDAH_EXAMPLE_CUSTOMER = 11
 SEED_DOMAIN = "@cargofit.test"
 DEMO_DESCRIPTION = "Simulated parcel (demo match)"
+# Asia/Riyadh is UTC+3 year-round (no DST). Avoid ZoneInfo so Windows
+# works without the tzdata package.
+RIYADH = timezone(timedelta(hours=3))
+CANCEL_REASON = "Customer no longer needs this shipment."
 
 # Box in centimetres. The product divided by 1_000_000 is the CSV capacity.
 VEHICLE_CARGO_CM: dict[str, tuple[Decimal, Decimal, Decimal]] = {
@@ -973,12 +986,326 @@ def print_summary(summary: Summary) -> None:
     print(f"  max |weight - csv|:          {summary.max_weight_deviation} kg ({summary.max_weight_row or 'n/a'})")
 
 
+@dataclass(frozen=True)
+class ScenarioSpec:
+    """One workflow scenario. Trip number matches carriers_simulated.csv order."""
+
+    name: str
+    trip_number: int
+    customer_number: int
+    carrier_number: int | None
+    price_sar: int | None
+    late_pickup: bool = False
+    transport_document: str | None = None
+
+
+@dataclass
+class ScenarioOutcome:
+    scenario: str
+    request_id: str
+    route: str
+    final_status: str
+
+
+# Demo-match requests moved through the real offer and status path.
+WORKFLOW_SCENARIOS: tuple[ScenarioSpec, ...] = (
+    ScenarioSpec("offered", 1, 1, 1, 450),
+    ScenarioSpec("offered", 2, 2, 2, 780),
+    ScenarioSpec("confirmed", 3, 3, 3, 960),
+    ScenarioSpec("confirmed", 4, 4, 4, 620),
+    ScenarioSpec("confirmed, late", 5, 5, 5, 540, late_pickup=True),
+    ScenarioSpec("picked_up", 6, 6, 6, 1200, transport_document="ETD-TEST-0001"),
+    ScenarioSpec("picked_up", 7, 7, 7, 1350, transport_document="ETD-TEST-0002"),
+    ScenarioSpec("in_transit", 8, 8, 8, 480),
+    ScenarioSpec("in_transit", 9, 9, 9, 1100),
+    ScenarioSpec("delivered", 10, 10, 10, 1500),
+    ScenarioSpec("cancelled", 14, 11, None, None),
+)
+
+
+def seed_email_ids(users: list[Any]) -> dict[str, str]:
+    """Map lower-case @cargofit.test emails to auth user ids."""
+    mapping: dict[str, str] = {}
+    for user in users:
+        email = user_email(user).lower()
+        if is_seed_email(email):
+            mapping[email] = user_id(user)
+    return mapping
+
+
+def as_signed_in_user(email: str, password: str) -> Any:
+    """Anon-key client signed in as one test user. auth.uid() is that user."""
+    url = require_env("SUPABASE_URL")
+    anon_key = require_env("SUPABASE_ANON_KEY")
+    client = create_client(url, anon_key)
+    result = client.auth.sign_in_with_password({"email": email, "password": password})
+    account = getattr(result, "user", None)
+    if account is None and isinstance(result, dict):
+        account = result.get("user")
+    if account is None:
+        raise RuntimeError(f"sign-in failed for {email}")
+    return client
+
+
+def departure_pickup_at(departure: date) -> datetime:
+    """15:00 Asia/Riyadh on the trip departure day."""
+    return datetime(departure.year, departure.month, departure.day, 15, 0, tzinfo=RIYADH)
+
+
+def late_pickup_at() -> datetime:
+    """About 12 hours from now, so a later cancel would be marked late."""
+    return datetime.now(timezone.utc) + timedelta(hours=12)
+
+
+def load_carrier_trip(service: Any, carrier_id: str) -> dict[str, Any]:
+    result = (
+        service.table("trips")
+        .select("id, carrier_id, origin_city, destination_city, departure_date, status")
+        .eq("carrier_id", carrier_id)
+        .limit(1)
+        .execute()
+    )
+    rows = result.data or []
+    if not rows:
+        raise RuntimeError("trip not found for carrier")
+    return rows[0]
+
+
+def demo_request_ids(service: Any) -> list[str]:
+    result = (
+        service.table("packages")
+        .select("request_id")
+        .eq("description", DEMO_DESCRIPTION)
+        .execute()
+    )
+    return list(dict.fromkeys(row["request_id"] for row in (result.data or [])))
+
+
+def find_demo_request(
+    service: Any,
+    customer_id: str,
+    trip: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Demo request for this customer whose destination and pickup date fit the trip."""
+    request_ids = demo_request_ids(service)
+    if not request_ids:
+        return None
+    preferred = (date.fromisoformat(str(trip["departure_date"])) - timedelta(days=1)).isoformat()
+    destination = str(trip["destination_city"]).strip()
+    matches: list[dict[str, Any]] = []
+    for group in chunked(request_ids):
+        result = (
+            service.table("shipment_requests")
+            .select("id, status, pickup_city, destination_city, preferred_pickup_date, customer_id")
+            .in_("id", group)
+            .eq("customer_id", customer_id)
+            .eq("destination_city", destination)
+            .eq("preferred_pickup_date", preferred)
+            .execute()
+        )
+        matches.extend(result.data or [])
+    if not matches:
+        return None
+    return matches[0]
+
+
+def request_status(service: Any, request_id: str) -> str:
+    result = (
+        service.table("shipment_requests")
+        .select("status")
+        .eq("id", request_id)
+        .limit(1)
+        .execute()
+    )
+    rows = result.data or []
+    if not rows:
+        raise RuntimeError("request disappeared")
+    return str(rows[0]["status"])
+
+
+def insert_offer_as_carrier(
+    email: str,
+    password: str,
+    carrier_id: str,
+    request_id: str,
+    trip_id: str,
+    price_sar: int,
+    proposed_pickup_at: datetime,
+) -> str:
+    client = as_signed_in_user(email, password)
+    try:
+        offer = insert_row(
+            client,
+            "offers",
+            {
+                "request_id": request_id,
+                "carrier_id": carrier_id,
+                "trip_id": trip_id,
+                "price_sar": price_sar,
+                "proposed_pickup_at": proposed_pickup_at.isoformat(),
+            },
+        )
+        return str(offer["id"])
+    finally:
+        client.auth.sign_out()
+
+
+def rpc_as_user(email: str, password: str, function: str, params: dict[str, Any]) -> Any:
+    client = as_signed_in_user(email, password)
+    try:
+        return client.rpc(function, params).execute()
+    finally:
+        client.auth.sign_out()
+
+
+def run_one_scenario(
+    service: Any,
+    password: str,
+    emails: dict[str, str],
+    spec: ScenarioSpec,
+) -> ScenarioOutcome:
+    customer_email = f"customer{spec.customer_number:02d}{SEED_DOMAIN}"
+    customer_id = emails.get(customer_email.lower())
+    if customer_id is None:
+        raise RuntimeError(f"{customer_email} was not found")
+
+    if spec.carrier_number is None:
+        # Cancelled scenario uses the Makkah demo on CAR-014's trip.
+        carrier_email = f"carrier{spec.trip_number:02d}{SEED_DOMAIN}"
+    else:
+        carrier_email = f"carrier{spec.carrier_number:02d}{SEED_DOMAIN}"
+    carrier_id = emails.get(carrier_email.lower())
+    if carrier_id is None:
+        raise RuntimeError(f"{carrier_email} was not found")
+
+    trip = load_carrier_trip(service, carrier_id)
+    request = find_demo_request(service, customer_id, trip)
+    if request is None:
+        raise RuntimeError(
+            f"no open demo request for {customer_email} matching "
+            f"CAR-{spec.trip_number:03d} destination and departure - 1 day"
+        )
+
+    route = f"{request['pickup_city']} → {request['destination_city']}"
+    request_id = str(request["id"])
+    if str(request["status"]) != "open":
+        raise RuntimeError(f"request is no longer open (status={request['status']})")
+
+    if spec.name == "cancelled":
+        rpc_as_user(
+            customer_email,
+            password,
+            "cancel_request",
+            {"p_request": request_id, "p_reason": CANCEL_REASON},
+        )
+        return ScenarioOutcome(spec.name, request_id, route, request_status(service, request_id))
+
+    if spec.price_sar is None or spec.carrier_number is None:
+        raise RuntimeError("offer scenarios require a carrier and price")
+
+    departure = date.fromisoformat(str(trip["departure_date"]))
+    pickup_at = late_pickup_at() if spec.late_pickup else departure_pickup_at(departure)
+    offer_id = insert_offer_as_carrier(
+        carrier_email,
+        password,
+        carrier_id,
+        request_id,
+        str(trip["id"]),
+        spec.price_sar,
+        pickup_at,
+    )
+
+    if spec.name == "offered":
+        return ScenarioOutcome(spec.name, request_id, route, request_status(service, request_id))
+
+    rpc_as_user(customer_email, password, "accept_offer", {"p_offer": offer_id})
+
+    if spec.name in ("confirmed", "confirmed, late"):
+        return ScenarioOutcome(spec.name, request_id, route, request_status(service, request_id))
+
+    if spec.transport_document:
+        rpc_as_user(
+            carrier_email,
+            password,
+            "set_transport_document",
+            {"p_request": request_id, "p_number": spec.transport_document},
+        )
+
+    rpc_as_user(
+        carrier_email,
+        password,
+        "advance_shipment_status",
+        {"p_request": request_id, "p_expected": "confirmed"},
+    )
+    if spec.name == "picked_up":
+        return ScenarioOutcome(spec.name, request_id, route, request_status(service, request_id))
+
+    rpc_as_user(
+        carrier_email,
+        password,
+        "advance_shipment_status",
+        {"p_request": request_id, "p_expected": "picked_up"},
+    )
+    if spec.name == "in_transit":
+        return ScenarioOutcome(spec.name, request_id, route, request_status(service, request_id))
+
+    rpc_as_user(
+        carrier_email,
+        password,
+        "advance_shipment_status",
+        {"p_request": request_id, "p_expected": "in_transit"},
+    )
+    if spec.name == "delivered":
+        return ScenarioOutcome(spec.name, request_id, route, request_status(service, request_id))
+
+    raise RuntimeError(f"unknown scenario {spec.name}")
+
+
+def print_scenario_summary(outcomes: list[ScenarioOutcome], skipped: list[str]) -> None:
+    print()
+    print("Scenario summary")
+    print(f"  {'scenario':<16}  {'request id':<36}  {'route':<28}  final status")
+    for row in outcomes:
+        print(f"  {row.scenario:<16}  {row.request_id:<36}  {row.route:<28}  {row.final_status}")
+    if not outcomes:
+        print("  (none completed)")
+    print(f"  skipped: {len(skipped)}")
+    for line in skipped:
+        print(f"    - {line}")
+
+
+def seed_workflow_scenarios(service: Any, password: str) -> None:
+    """Move selected demo-match requests through the real offer and status path."""
+    require_env("SUPABASE_ANON_KEY")
+    emails = seed_email_ids(list_all_users(service))
+    outcomes: list[ScenarioOutcome] = []
+    skipped: list[str] = []
+    print()
+    print("Running workflow scenarios…")
+    for spec in WORKFLOW_SCENARIOS:
+        label = f"{spec.name} (CAR-{spec.trip_number:03d}, customer{spec.customer_number:02d})"
+        try:
+            outcome = run_one_scenario(service, password, emails, spec)
+            outcomes.append(outcome)
+            print(f"  ok: {label} → {outcome.final_status}")
+        except Exception as exc:
+            message = f"{label}: {short_error(exc)}"
+            skipped.append(message)
+            print(f"  skip: {message}")
+    print_scenario_summary(outcomes, skipped)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Seed the CARGOFIT development database.")
     parser.add_argument(
         "--reset",
         action="store_true",
         help="Delete existing @cargofit.test users and their rows before seeding.",
+    )
+    parser.add_argument(
+        "--scenarios-only",
+        action="store_true",
+        help="Run only the workflow-scenarios step on an already seeded database.",
     )
     return parser.parse_args()
 
@@ -987,10 +1314,19 @@ def main() -> None:
     load_dotenv(ROOT / ".env")
     assert_dev_target()
     args = parse_args()
+    if args.reset and args.scenarios_only:
+        print("Refusing to run: --reset cannot be used with --scenarios-only.", file=sys.stderr)
+        raise SystemExit(1)
+
     # Read the password here so it is never written into source code.
     password = require_env("SEED_USER_PASSWORD")
     client = make_client()
     check_connection(client)
+
+    if args.scenarios_only:
+        seed_workflow_scenarios(client, password)
+        return
+
     # Fail before creating or deleting users when the cities migration is missing.
     cities = load_cities(client)
     known_cities = city_name_set(cities)
@@ -1021,6 +1357,7 @@ def main() -> None:
     seed_shipments(client, shipment_rows, customer_ids, shift, known_cities, summary)
     seed_demo_matches(client, seeded_trips, customer_ids, cities, summary)
     print_summary(summary)
+    seed_workflow_scenarios(client, password)
 
 
 if __name__ == "__main__":

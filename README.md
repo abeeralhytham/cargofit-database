@@ -16,6 +16,7 @@ Apply the files in this order. Each file is one section of the Phase 1 schema.
 | `supabase/migrations/20261108000006_row_level_security.sql` | Row level security policies (BR-08). |
 | `supabase/migrations/20261108000007_privileges.sql` | Grants and revokes. Status columns change only through the RPC functions. The file ends with the original note on promoting an admin. |
 | `supabase/migrations/20261110000001_matching_compliance_admin_rules.sql` | Radius and date matching, the Saudi city list, carrier licence, transport document, cancellation, and the admin fallback. See Business rules. |
+| `supabase/migrations/20261121000001_shipment_reference.sql` | `shipment_requests.ref_no`, a database-assigned shipment number. See Business rules. |
 
 The line `-- Original schema text follows.` in each of the first seven files marks the start of the copied schema text.
 
@@ -125,7 +126,7 @@ Every row in `seed/data/` is simulated. Read [seed/data/README.md](seed/data/REA
 
 ## Business rules
 
-Defined in `supabase/migrations/20261110000001_matching_compliance_admin_rules.sql`. Change the three constants below rather than repeating the numbers in the checks.
+Rules 1–9 are defined in `supabase/migrations/20261110000001_matching_compliance_admin_rules.sql`. The shipment reference (rule 10) is defined in `supabase/migrations/20261121000001_shipment_reference.sql`. Change the three constants below rather than repeating the numbers in the checks.
 
 | Constant | Value | Used for |
 |---|---|---|
@@ -142,6 +143,7 @@ Defined in `supabase/migrations/20261110000001_matching_compliance_admin_rules.s
 7. **UC-04 / UC-15.** The customer who owns the request, or an administrator, can cancel `open`, `offered`, or `confirmed`. An administrator must give a reason. `picked_up` and `in_transit` raise `The shipment has already been picked up`. `delivered` and `cancelled` raise `This shipment cannot be cancelled`. Capacity returns to the trip only when the status was `confirmed`. That same case sets `late_cancellation` when the pickup is sooner than `late_cancellation_hours()` from now. A pickup exactly that many hours away is not late.
 8. **Status retries.** `advance_shipment_status` takes the status the app is currently showing. If the row has already moved on, it raises `Status already updated` and writes nothing.
 9. **UC-15 admin fallback.** `admin_advance_status` moves a shipment along the same path (`confirmed` → `picked_up` → `in_transit` → `delivered`) when the carrier stops updating. It uses the same expected-status check and requires a note, which is stored as `Updated by admin: ` plus that note.
+10. **Shipment reference.** `shipment_requests.ref_no` is `bigint generated always as identity`, unique and not null. Adding the column numbers the rows that already exist, and each new request receives the next number. Signed-in users who can already see the request can read it: `authenticated` still has table-level `SELECT` from `20261108000007_privileges.sql`, and the `requests: read` policy covers every column, so this migration adds no column grant. `anon` has no table access. `INSERT` and `UPDATE` for `authenticated` stay limited to the columns named in that privileges migration, which do not include `ref_no`. `GENERATED ALWAYS` also rejects a value supplied on insert or update. The apps display it as `CF-` plus `ref_no` zero-padded to 6 digits, for example `CF-000123`. A number with more than 6 digits is shown in full.
 
 `accept_offer` is unchanged. It still re-checks capacity inside one transaction with row locks.
 

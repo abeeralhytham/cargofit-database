@@ -9,8 +9,12 @@ Users
     A carrier also gets license_number (TGA-TEST-0001 upward). The
     handle_new_user trigger inserts the profiles row. Carriers 01–25 are
     then marked verified with a service-role update; license_verified_by
-    stays null. Carriers 26–30 stay unverified. The script does not write
-    to the auth tables itself.
+    stays null. Carriers 26–30 stay unverified. At the end, customer 12
+    and carrier 11 are set to account_status suspended. Neither is used by
+    a demo-match request or a workflow scenario. Customer 12 still has the
+    ordinary round-robin shipments. Carrier 11 stays verified and still has
+    a vehicle and trip; that trip is not a demo-match trip. The script does
+    not write to the auth tables itself.
 
 Carriers (first 30 CSV rows)
     One vehicle and one active trip per carrier. The plate is TST-0001
@@ -59,8 +63,9 @@ Workflow scenarios
     demo-match requests are moved through the real app functions. The
     service-role client only finds the rows. Each insert and RPC uses a
     separate anon-key client signed in as that test user. --scenarios-only
-    runs just that step on an already seeded database. --reset still
-    removes the offers and status changes with the rest of the seed data.
+    runs just that step on an already seeded database, then suspends the
+    same two accounts. --reset still removes the offers and status changes
+    with the rest of the seed data, then loads and suspends again.
 """
 
 from __future__ import annotations
@@ -91,6 +96,11 @@ NEARBY_DEMO_TRIPS = 3
 # Same kilometre value as public.default_match_radius_km().
 NEARBY_RADIUS_KM = 100.0
 JEDDAH_EXAMPLE_CUSTOMER = 11
+# Outside demo matches (customers 01–11, trips 01–10, and the Jeddah trip
+# CAR-014) and outside WORKFLOW_SCENARIOS (carriers 01–10). Carrier 11 is
+# inside the verified range.
+SUSPENDED_CUSTOMER_NUMBER = 12
+SUSPENDED_CARRIER_NUMBER = 11
 SEED_DOMAIN = "@cargofit.test"
 DEMO_DESCRIPTION = "Simulated parcel (demo match)"
 # Asia/Riyadh is UTC+3 year-round (no DST). Avoid ZoneInfo so Windows
@@ -1261,6 +1271,45 @@ def run_one_scenario(
     raise RuntimeError(f"unknown scenario {spec.name}")
 
 
+def suspend_seed_accounts(client: Any) -> None:
+    """Set the unused customer and verified carrier to suspended.
+
+    The service role has no auth.uid(), so the profile trigger allows the
+    account_status change. Licence verification is left as it is.
+    """
+    emails = seed_email_ids(list_all_users(client))
+    targets = (
+        (SUSPENDED_CUSTOMER_NUMBER, "customer", False),
+        (SUSPENDED_CARRIER_NUMBER, "carrier", True),
+    )
+    print()
+    print("Suspending accounts")
+    for number, role, must_be_verified in targets:
+        email = f"{role}{number:02d}{SEED_DOMAIN}"
+        account_id = emails.get(email.lower())
+        if account_id is None:
+            raise RuntimeError(f"{email} was not found")
+        client.table("profiles").update({"account_status": "suspended"}).eq("id", account_id).execute()
+        result = (
+            client.table("profiles")
+            .select("role, account_status, license_verified_at")
+            .eq("id", account_id)
+            .limit(1)
+            .execute()
+        )
+        rows = result.data or []
+        if not rows:
+            raise RuntimeError(f"{email} profile was not found after the update")
+        row = rows[0]
+        if row["role"] != role or row["account_status"] != "suspended":
+            raise RuntimeError(
+                f"{email} is role={row['role']} account_status={row['account_status']}"
+            )
+        if must_be_verified and not row.get("license_verified_at"):
+            raise RuntimeError(f"{email} is suspended but the licence is not verified")
+        print(f"  {email}: suspended")
+
+
 def print_scenario_summary(outcomes: list[ScenarioOutcome], skipped: list[str]) -> None:
     print()
     print("Scenario summary")
@@ -1305,7 +1354,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--scenarios-only",
         action="store_true",
-        help="Run only the workflow-scenarios step on an already seeded database.",
+        help="Run only the workflow-scenarios step on an already seeded database, then suspend the unused test accounts.",
     )
     return parser.parse_args()
 
@@ -1325,6 +1374,7 @@ def main() -> None:
 
     if args.scenarios_only:
         seed_workflow_scenarios(client, password)
+        suspend_seed_accounts(client)
         return
 
     # Fail before creating or deleting users when the cities migration is missing.
@@ -1358,6 +1408,7 @@ def main() -> None:
     seed_demo_matches(client, seeded_trips, customer_ids, cities, summary)
     print_summary(summary)
     seed_workflow_scenarios(client, password)
+    suspend_seed_accounts(client)
 
 
 if __name__ == "__main__":

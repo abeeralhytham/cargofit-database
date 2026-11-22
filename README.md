@@ -67,12 +67,13 @@ python seed/seed.py --reset
 python seed/seed.py --scenarios-only
 ```
 
-The first command loads the data, then runs the workflow scenarios. If users ending in `@cargofit.test` already exist, it stops. `--reset` deletes only those users (and their vehicles, trips, requests, offers, and packages, including demo-match requests and scenario rows) and loads the data again, then runs the scenarios. `--scenarios-only` runs only the scenarios on an already seeded database; it skips any chosen request that is no longer `open`. Do not combine `--reset` with `--scenarios-only`.
+The first command loads the data, then runs the workflow scenarios, then suspends the two accounts below. If users ending in `@cargofit.test` already exist, it stops. `--reset` deletes only those users (and their vehicles, trips, requests, offers, and packages, including demo-match requests and scenario rows) and loads the data again, then runs the scenarios and suspends the same two accounts. `--scenarios-only` runs only the scenarios on an already seeded database, then suspends those accounts; it skips any chosen request that is no longer `open`. Do not combine `--reset` with `--scenarios-only`.
 
 What it creates:
 
 - 20 customers, `customer01@cargofit.test` … `customer20@cargofit.test`
 - 30 carriers, `carrier01@cargofit.test` … `carrier30@cargofit.test`, with licence numbers `TGA-TEST-0001` … `TGA-TEST-0030`. Carriers 01–25 are verified. Carriers 26–30 are not. `license_verified_by` stays empty.
+- two suspended accounts, set at the end with the service-role client: `customer12@cargofit.test` and verified `carrier11@cargofit.test`. They are not used by a demo-match request or a workflow scenario. Customer 12 still has the ordinary round-robin shipments. Carrier 11 still has a vehicle and trip (CAR-011); that trip is not a demo-match trip.
 - one vehicle and one active trip for each of the first 30 carrier rows. A row whose city is not in `cities` is skipped and logged.
 - one open shipment request for each of the first 100 shipment rows, with packages. A row whose city is not in `cities` is skipped and logged.
 - one extra open demo-match request for each of the first 10 trips (customers 01–10). Trips 1–3 use the nearest other city within 100 km of the origin when one exists. With the current coordinates, trip 1 stays Hail → Tabuk, and trips 2 and 3 pick up in Unaizah.

@@ -1,4 +1,4 @@
-# CARGOFIT – Data Generation (SIMULATED DATA)
+# Cargofit – Data Generation (SIMULATED DATA)
 
 These scripts produce the simulated datasets listed as P-02 and M-01 in
 `CARGOFIT_Data_Classification.xlsx`. Every row they write is tagged

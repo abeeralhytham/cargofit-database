@@ -1,4 +1,4 @@
-# CARGOFIT database
+# Cargofit database
 
 This repository is the shared database for **cargofit-api**, **cargofit-dashboard**, and **cargofit-app**. It is a Supabase project (PostgreSQL). The schema lives in `supabase/migrations`. Simulated development data lives in `seed/`.
 

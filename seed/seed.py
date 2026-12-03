@@ -1,4 +1,4 @@
-"""Load simulated CARGOFIT data into a development Supabase project.
+"""Load simulated Cargofit data into a development Supabase project.
 
 The CSVs in seed/data are simulated (see seed/data/README.md). They do not
 match the tables one-to-one, so this script reshapes them.
@@ -1345,7 +1345,7 @@ def seed_workflow_scenarios(service: Any, password: str) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Seed the CARGOFIT development database.")
+    parser = argparse.ArgumentParser(description="Seed the Cargofit development database.")
     parser.add_argument(
         "--reset",
         action="store_true",

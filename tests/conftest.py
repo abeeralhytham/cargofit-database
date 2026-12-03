@@ -1,4 +1,4 @@
-"""Fixtures for CARGOFIT database integration tests.
+"""Fixtures for Cargofit database integration tests.
 
 Reads SUPABASE_URL, SUPABASE_ANON_KEY, and SEED_USER_PASSWORD from .env.
 Refuses to run unless SEED_TARGET=dev. Signs in as seeded users with the
